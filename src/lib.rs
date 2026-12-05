@@ -23,6 +23,10 @@
 //! Two things here block instead, for a caller with no render loop to keep
 //! free: [`request_blocking`], one request and its result, and [`raise`],
 //! which brings an app's own window to the front.
+//!
+//! [`child`] is the same wire format over the stdio of a child process, an
+//! app's own core, under the same rule: a thread reads, and hands what it
+//! reads to a sink.
 
 use std::io::{
     BufRead,
@@ -56,6 +60,7 @@ use serde_json::{
     Value,
 };
 
+pub mod child;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod raise;
