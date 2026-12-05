@@ -9,6 +9,12 @@ description = "Non-blocking NDJSON client for the ShojiWM IPC socket (part of Mi
 [lib]
 name = "minka_ipc"
 
+[features]
+# The stand-in compositor of this crate's own tests (src/fake.rs), for the
+# tests of the apps: each turns it on as a dev-dependency only, so no build
+# of minka has it.
+fake = []
+
 [dependencies]
 calloop = "0.14"
 serde_json = "1"

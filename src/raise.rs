@@ -151,7 +151,7 @@ pub fn trouble(raised: &Result<Raise, RequestError>, window: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{cleanup, read_request, server};
+    use crate::fake::{cleanup, read_request, server};
     use std::io::{BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;

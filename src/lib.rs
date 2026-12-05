@@ -9,9 +9,15 @@
 //!   broadcast  {"event": "...", "payload": ...}
 //!
 //! Design rule R1 of the Minka shell: never block the render loop. All
-//! socket I/O lives on a dedicated thread; events reach the consumer
-//! through a `calloop` channel it inserts into its own event loop. The
-//! socket is recreated whenever the ShojiWM config hot-reloads, so
+//! socket I/O lives on a dedicated thread, which hands each event, as its
+//! line arrives, to the sink the client was started with
+//! ([`IpcClient::spawn_to`]): a closure that passes it on to where it is
+//! handled. The apps' sinks send into their toolkit's channel to the UI
+//! thread, so an event is handled before the next frame and nothing polls
+//! for it; this crate never names a toolkit. [`IpcClient::spawn`] and
+//! [`IpcClient::spawn_at`] are the same with a sink that sends into a
+//! `calloop` channel, for a consumer with an event loop or a thread of its
+//! own. The socket is recreated whenever the ShojiWM config hot-reloads, so
 //! reconnecting forever (1s backoff) is a feature, not error handling.
 //!
 //! Two things here block instead, for a caller with no render loop to keep
@@ -24,6 +30,7 @@ use std::io::{
     Read,
     Write,
 };
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{
@@ -49,6 +56,8 @@ use serde_json::{
     Value,
 };
 
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 pub mod raise;
 
 #[derive(Debug)]
@@ -67,6 +76,20 @@ pub enum IpcEvent {
         id: u64,
         result: Result<Value, Value>,
     },
+}
+
+impl IpcEvent {
+    /// Whether a consumer that handles the broadcasts named in `broadcasts`,
+    /// and no other, has a use for this event: every event that is not a
+    /// broadcast, and those broadcasts. The compositor sends every client
+    /// every broadcast, so a sink asks this before it wakes its consumer
+    /// ([`IpcClient::spawn_to`]).
+    pub fn is_for(&self, broadcasts: &[&str]) -> bool {
+        match self {
+            IpcEvent::Broadcast { event, .. } => broadcasts.contains(&event.as_str()),
+            _ => true,
+        }
+    }
 }
 
 pub struct IpcClient {
@@ -107,9 +130,36 @@ impl IpcClient {
     }
 
     /// The same on the socket at `path`: for a caller that is handed its
-    /// socket, and for a test with a server of its own.
+    /// socket, and for a test with a server of its own. It is
+    /// [`IpcClient::spawn_to`] with a sink that sends into the channel, and
+    /// says that its consumer is gone once the channel has been dropped.
     pub fn spawn_at(path: PathBuf) -> std::io::Result<(Arc<IpcClient>, Channel<IpcEvent>)> {
         let (tx, rx) = channel::channel();
+        let client = Self::spawn_to(path, move |event| match tx.send(event) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        })?;
+        Ok((client, rx))
+    }
+
+    /// Start the I/O thread on the socket at `path` and hand every event to
+    /// `sink`: [`IpcEvent::Connected`] when the socket is connected, each
+    /// broadcast and each reply in the order their lines came, and
+    /// [`IpcEvent::Disconnected`] when the connection is lost, after which
+    /// the thread connects again. This is the one way events are delivered:
+    /// [`IpcClient::spawn_at`] is this with a sink of its own.
+    ///
+    /// `sink` runs on the I/O thread, so it does no more than hand the event
+    /// on to where it is handled (a channel, the wake-up of a UI thread).
+    /// What it does not hand on costs its consumer nothing: see
+    /// [`IpcEvent::is_for`]. It returns [`ControlFlow::Break`] to say that
+    /// its consumer is gone, and the thread ends there, the sink dropped
+    /// with it. While it returns [`ControlFlow::Continue`] the thread goes
+    /// on, for as long as the process runs.
+    pub fn spawn_to(
+        path: PathBuf,
+        mut sink: impl FnMut(IpcEvent) -> ControlFlow<()> + Send + 'static,
+    ) -> std::io::Result<Arc<IpcClient>> {
         let client = Arc::new(IpcClient {
             writer: Arc::new(
                 Mutex::new(
@@ -135,9 +185,7 @@ impl IpcClient {
                     .unwrap() = stream
                     .try_clone()
                     .ok();
-                if tx.send(
-                    IpcEvent::Connected
-                ).is_err() {
+                if sink(IpcEvent::Connected).is_break() {
                     // consumer gone
                     return;
                 }
@@ -158,7 +206,7 @@ impl IpcClient {
                     ) else {
                         continue;
                     };
-                    if tx.send(event).is_err() {
+                    if sink(event).is_break() {
                         return;
                     }
                 }
@@ -166,9 +214,7 @@ impl IpcClient {
                 *writer
                     .lock()
                     .unwrap() = None;
-                if tx.send(
-                    IpcEvent::Disconnected
-                ).is_err() {
+                if sink(IpcEvent::Disconnected).is_break() {
                     return;
                 }
                 thread::sleep(
@@ -176,7 +222,7 @@ impl IpcClient {
                 );
             })?;
 
-        Ok((client, rx))
+        Ok(client)
     }
 
     /// Fire a request; the reply arrives as `IpcEvent::Response` with the
@@ -396,34 +442,8 @@ fn parse_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
-
-    /// A socket in a directory of its own, answered once by `serve`.
-    pub(crate) fn server(
-        name: &str,
-        serve: impl FnOnce(UnixStream) + Send + 'static,
-    ) -> (std::path::PathBuf, thread::JoinHandle<()>) {
-        let dir = std::env::temp_dir().join(format!("minka-ipc-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ipc.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            serve(stream);
-        });
-        (path, handle)
-    }
-
-    pub(crate) fn read_request(stream: &UnixStream) -> Value {
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    }
-
-    pub(crate) fn cleanup(path: &std::path::Path) {
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
+    use crate::fake::{cleanup, read_request, server, until, Fake};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
     #[test]
     fn the_answer_is_found_after_broadcasts() {
@@ -605,5 +625,221 @@ mod tests {
         // Not connected any more, so nothing is sent and there is no id.
         assert_eq!(client.request("minka.revision", Value::Null), None);
         cleanup(&path);
+    }
+
+    /// A client on `fake`'s socket whose sink keeps every event for the
+    /// test, and says that its consumer is gone once the test has dropped
+    /// its end.
+    fn listening(fake: &Fake) -> (Arc<IpcClient>, Receiver<IpcEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let client = IpcClient::spawn_to(fake.socket.clone(), move |event| match tx.send(event) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
+        })
+        .unwrap();
+        (client, rx)
+    }
+
+    /// The next event the sink was given; a panic if none comes in five seconds.
+    fn heard(events: &Receiver<IpcEvent>) -> IpcEvent {
+        events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an event in five seconds")
+    }
+
+    /// The name of the broadcast `event` is.
+    fn broadcast(event: IpcEvent) -> String {
+        match event {
+            IpcEvent::Broadcast { event, .. } => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn line(event: &str) -> Value {
+        json!({ "event": event, "payload": { "of": event } })
+    }
+
+    #[test]
+    fn the_sink_is_given_every_event_in_the_order_it_came() {
+        let fake = Fake::new("sink-order", |request| {
+            (request["method"] == "workspaces.get").then(|| json!({ "result": { "monitors": [] } }))
+        });
+        let (client, events) = listening(&fake);
+        assert!(matches!(heard(&events), IpcEvent::Connected));
+
+        // A broadcast, then a reply: the request is sent only once the
+        // broadcast has been heard, so its reply is written after it.
+        fake.broadcast("snap.preview", json!({ "of": "snap.preview" }));
+        match heard(&events) {
+            IpcEvent::Broadcast { event, payload } => {
+                assert_eq!(event, "snap.preview");
+                assert_eq!(payload, json!({ "of": "snap.preview" }));
+            }
+            other => panic!("{other:?}"),
+        }
+        let id = client
+            .request("workspaces.get", json!({}))
+            .expect("connected");
+        match heard(&events) {
+            IpcEvent::Response {
+                id: answered,
+                result,
+            } => {
+                assert_eq!(answered, id);
+                assert_eq!(result.unwrap(), json!({ "monitors": [] }));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Seven lines in one write: the five that are events reach the sink
+        // one by one in that order. A line that is no event (not JSON,
+        // empty) is passed over, and an error for an answer is an answer.
+        fake.say(format!(
+            "{}\nnot json\n{}\n\n{}\n{}\n{}",
+            line("workspaces.changed"),
+            line("windows.rects"),
+            json!({ "id": 99, "error": "no such method" }),
+            line("ui.startMenu"),
+            json!({ "event": "bare" }),
+        ));
+        assert_eq!(broadcast(heard(&events)), "workspaces.changed");
+        assert_eq!(broadcast(heard(&events)), "windows.rects");
+        match heard(&events) {
+            IpcEvent::Response { id: 99, result } => {
+                assert_eq!(result.unwrap_err(), "no such method")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(broadcast(heard(&events)), "ui.startMenu");
+        match heard(&events) {
+            IpcEvent::Broadcast { event, payload } => {
+                assert_eq!(event, "bare");
+                assert_eq!(payload, Value::Null);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(events.try_recv().is_err(), "nothing else came");
+    }
+
+    #[test]
+    fn a_session_that_goes_and_comes_back_is_told_to_the_sink() {
+        let fake = Fake::new("sink-reconnect", |_| None);
+        let (client, events) = listening(&fake);
+        assert!(matches!(heard(&events), IpcEvent::Connected));
+        let first = client
+            .request("workspaces.get", json!({}))
+            .expect("connected");
+        assert_eq!(fake.wait_for(1)[0].0, 1, "on the first connection");
+
+        // The session goes, and stays away until this test has looked.
+        fake.leave();
+        assert!(matches!(heard(&events), IpcEvent::Disconnected));
+        // The sink is told once the writer is gone, so from then on nothing
+        // is sent and there is no id.
+        assert_eq!(client.request("workspaces.get", json!({})), None);
+
+        // A session is there again: the thread finds it within a second
+        // and says so, and a request goes down the new connection under an
+        // id that was not used.
+        fake.come_back();
+        assert!(matches!(heard(&events), IpcEvent::Connected));
+        let second = client
+            .request("workspaces.get", json!({}))
+            .expect("connected again");
+        assert!(second > first);
+        let received = fake.wait_for(2);
+        assert_eq!(received[1].0, 2, "on the second connection");
+        assert_eq!(
+            received.len(),
+            2,
+            "what was asked while away was not sent later"
+        );
+        assert!(events.try_recv().is_err(), "nothing else came");
+    }
+
+    #[test]
+    fn the_thread_ends_when_the_sink_says_its_consumer_is_gone() {
+        let fake = Fake::new("sink-gone", |_| None);
+        let (tx, events) = mpsc::channel();
+        let client = IpcClient::spawn_to(fake.socket.clone(), move |event| {
+            let last = matches!(&event, IpcEvent::Broadcast { event, .. } if event == "last");
+            tx.send(event).unwrap();
+            if last {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+        assert!(matches!(heard(&events), IpcEvent::Connected));
+
+        // Three lines in one write. The sink says "gone" at the second.
+        fake.say(format!(
+            "{}\n{}\n{}",
+            line("first"),
+            line("last"),
+            line("after")
+        ));
+        assert_eq!(broadcast(heard(&events)), "first");
+        assert_eq!(broadcast(heard(&events)), "last");
+        // The thread ended there. It dropped the sink, and the sender with
+        // it, so the channel says that nobody sends any more: the line that
+        // came after "last" was never handed over, and no "disconnected".
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        // It let go of the client as well.
+        until("the thread to let go of the client", || {
+            Arc::strong_count(&client.writer) == 1
+        });
+    }
+
+    #[test]
+    fn a_client_whose_channel_was_dropped_ends_its_thread_at_the_next_event() {
+        let fake = Fake::new("channel-gone", |_| None);
+        let (client, events) = IpcClient::spawn_at(fake.socket.clone()).unwrap();
+        assert!(matches!(next(&events), IpcEvent::Connected));
+        // The thread holds the client's writer for as long as it runs.
+        assert_eq!(Arc::strong_count(&client.writer), 2);
+        drop(events);
+        fake.broadcast("snap.preview", Value::Null);
+        until("the thread to end", || {
+            Arc::strong_count(&client.writer) == 1
+        });
+    }
+
+    #[test]
+    fn an_event_is_for_a_consumer_unless_it_is_a_broadcast_it_does_not_handle() {
+        let broadcast = |event: &str| IpcEvent::Broadcast {
+            event: event.into(),
+            payload: Value::Null,
+        };
+        let handled = ["workspaces.changed", "ui.startMenu"];
+        assert!(broadcast("workspaces.changed").is_for(&handled));
+        assert!(broadcast("ui.startMenu").is_for(&handled));
+        assert!(!broadcast("windows.rects").is_for(&handled));
+        assert!(!broadcast("snap.preview").is_for(&handled));
+        // A name is matched whole.
+        assert!(!broadcast("workspaces").is_for(&handled));
+        assert!(!broadcast("workspaces.changed.more").is_for(&handled));
+        assert!(!broadcast("").is_for(&handled));
+        // A consumer that handles no broadcast is given none.
+        assert!(!broadcast("workspaces.changed").is_for(&[]));
+        // Everything else is for every consumer.
+        for broadcasts in [&handled[..], &[]] {
+            assert!(IpcEvent::Connected.is_for(broadcasts));
+            assert!(IpcEvent::Disconnected.is_for(broadcasts));
+            let answer = IpcEvent::Response {
+                id: 1,
+                result: Ok(Value::Null),
+            };
+            assert!(answer.is_for(broadcasts));
+            let refusal = IpcEvent::Response {
+                id: 2,
+                result: Err(json!("no")),
+            };
+            assert!(refusal.is_for(broadcasts));
+        }
     }
 }
