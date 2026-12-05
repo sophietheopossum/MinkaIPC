@@ -19,7 +19,11 @@
 //! session.)
 //!
 //! [`choose`] is that choice over a `workspaces.get` result, and
-//! [`raise_at`] the two requests on a connection of their own.
+//! [`raise_at`] the two requests on a connection of their own. MinkaConf,
+//! MinkaSyu and MinkaMon raise their windows with it, each with its own
+//! rule for which window is its own; MinkaMon's looks at the whole result
+//! ([`raise_chosen_at`]). [`trouble`] is what each says in its log when a
+//! raise did not bring its window up.
 
 use std::path::Path;
 use std::time::Duration;
@@ -101,8 +105,21 @@ pub fn raise_at(
     ours: impl Fn(&Value) -> bool,
     timeout: Duration,
 ) -> Result<Raise, RequestError> {
+    raise_chosen_at(socket, |view| choose(view, ours), timeout)
+}
+
+/// [`raise_at`] with the choice handed in: `decide` is given the result of
+/// `workspaces.get` and says what the raise comes to. For an app whose
+/// rule is more than one test of a window: MinkaMon takes the window that
+/// has its main role, and the one with its title only when none has the
+/// role. [`choose`] is what such a rule is made of.
+pub fn raise_chosen_at(
+    socket: &Path,
+    decide: impl FnOnce(&Value) -> Raise,
+    timeout: Duration,
+) -> Result<Raise, RequestError> {
     let mut session = Blocking::connect(socket, timeout)?;
-    let choice = choose(&session.ask("workspaces.get", json!({}))?, ours);
+    let choice = decide(&session.ask("workspaces.get", json!({}))?);
     if let Raise::Activate(id) = &choice {
         session.ask("windows.activate", json!({ "windowId": id }))?;
     }
@@ -113,6 +130,22 @@ pub fn raise_at(
 pub fn raise(ours: impl Fn(&Value) -> bool, timeout: Duration) -> Result<Raise, RequestError> {
     let socket = IpcClient::socket_path().ok_or(RequestError::NoSocket)?;
     raise_at(&socket, ours, timeout)
+}
+
+/// What an app that was started again says in its log of a raise that did
+/// not bring its window to the front; `None` for one that did, or had no
+/// need to. `window` says which window was looked for, after "window of":
+/// "app id MinkaConf".
+pub fn trouble(raised: &Result<Raise, RequestError>, window: &str) -> Option<String> {
+    match raised {
+        Ok(Raise::Activate(_) | Raise::InFront) => None,
+        Ok(Raise::NoWindow) => Some(format!(
+            "started again, and the session has no window of {window} to raise"
+        )),
+        Err(e) => Some(format!(
+            "started again, and this window could not be raised: {e}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +459,91 @@ mod tests {
         );
         assert_eq!(raised.unwrap(), Raise::NoWindow);
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn a_raise_can_be_decided_over_the_whole_result() {
+        // The rule is given the result as the compositor sent it, and the
+        // window it names is the one activated.
+        let (tx, rx) = mpsc::channel();
+        let (path, server) = server("raise-decided", move |mut stream| {
+            let first = read_request(&stream);
+            let windows = json!([
+                window("w1", "firefox", true, false),
+                window("w7", APP, false, false),
+            ]);
+            reply(&mut stream, &first, json!({ "result": view(windows) }));
+            let second = read_request(&stream);
+            reply(&mut stream, &second, json!({}));
+            tx.send(second).unwrap();
+        });
+        let seen = std::cell::RefCell::new(Value::Null);
+        let raised = raise_chosen_at(
+            &path,
+            |view| {
+                seen.replace(view.clone());
+                // Whatever the windows say of themselves.
+                activate("w1")
+            },
+            WAIT,
+        );
+        server.join().unwrap();
+        cleanup(&path);
+        assert_eq!(raised.unwrap(), activate("w1"));
+        assert_eq!(
+            seen.into_inner(),
+            view(json!([
+                window("w1", "firefox", true, false),
+                window("w7", APP, false, false),
+            ]))
+        );
+        assert_eq!(
+            rx.recv().unwrap(),
+            json!({ "id": 2, "method": "windows.activate", "params": { "windowId": "w1" } })
+        );
+    }
+
+    #[test]
+    fn a_rule_that_decides_on_nothing_sends_nothing() {
+        for decided in [Raise::InFront, Raise::NoWindow] {
+            let (tx, rx) = mpsc::channel();
+            let (path, server) = server("raise-undecided", move |mut stream| {
+                let first = read_request(&stream);
+                let windows = json!([window("w7", APP, false, false)]);
+                reply(&mut stream, &first, json!({ "result": view(windows) }));
+                let mut rest = String::new();
+                let _ = BufReader::new(&stream).read_to_string(&mut rest);
+                tx.send(rest).unwrap();
+            });
+            let wanted = decided.clone();
+            let raised = raise_chosen_at(&path, |_| decided, WAIT);
+            server.join().unwrap();
+            cleanup(&path);
+            assert_eq!(raised.unwrap(), wanted);
+            assert_eq!(rx.recv().unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn a_raise_that_did_not_bring_the_window_up_says_why() {
+        let window = "app id MinkaConf";
+        assert_eq!(trouble(&Ok(activate("w7")), window), None);
+        assert_eq!(trouble(&Ok(Raise::InFront), window), None);
+        assert_eq!(
+            trouble(&Ok(Raise::NoWindow), window).as_deref(),
+            Some("started again, and the session has no window of app id MinkaConf to raise")
+        );
+        assert_eq!(
+            trouble(&Err(RequestError::TimedOut), window).as_deref(),
+            Some("started again, and this window could not be raised: no answer in time")
+        );
+        assert_eq!(
+            trouble(&Err(RequestError::NoSocket), "role minkamon.main").as_deref(),
+            Some(
+                "started again, and this window could not be raised: \
+                 XDG_RUNTIME_DIR / WAYLAND_DISPLAY not set"
+            )
+        );
     }
 
     #[test]
