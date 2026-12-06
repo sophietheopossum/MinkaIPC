@@ -2,7 +2,7 @@
 //! the wire format of the compositor's socket (see the top of the crate).
 //! MinkaSyu's window talks to its update core this way, and MinkaLedger's
 //! core speaks the same on its stdio: each is the app's own binary, run
-//! under another name.
+//! under another name ([`program`]).
 //!
 //! As with the socket, nothing here polls, and reading never makes a
 //! render loop wait for the child. A thread reads the child's stdout and
@@ -35,6 +35,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -103,6 +104,25 @@ pub enum Stderr {
     /// this is not for a child that leaves its stderr to a process which
     /// outlives it.
     Lines,
+}
+
+/// The program of a child that is the app's own binary under another name:
+/// `overridden`, the value of the variable that names another program, when
+/// it is set and not empty, else this binary run as `name`. MinkaDE's one
+/// binary picks the app by the name it was started as, and /proc/self/exe
+/// is the build that runs even after an upgrade replaced the file, so a
+/// child started again speaks its parent's protocol. The caller adds the
+/// arguments.
+pub fn program(overridden: Option<OsString>, name: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+    match overridden.filter(|v| !v.is_empty()) {
+        Some(program) => Command::new(program),
+        None => {
+            let mut own = Command::new("/proc/self/exe");
+            own.arg0(name);
+            own
+        }
+    }
 }
 
 type Callback = Box<dyn FnOnce(Answer)>;
@@ -1007,5 +1027,24 @@ exit 1
             next(&events),
             Event { generation: 2, what: What::Reply { id: 2, result: Ok(json!("somebody")) } }
         );
+    }
+
+    #[test]
+    fn a_variable_that_is_set_and_not_empty_names_the_program() {
+        let named = program(Some("/opt/try/minka-ledger".into()), "minka-ledger");
+        assert_eq!(named.get_program(), "/opt/try/minka-ledger");
+    }
+
+    #[test]
+    fn otherwise_the_program_is_this_binary_under_the_name() {
+        // MinkaDE's one binary picks the app by that name: under the
+        // parent's own it would be a second parent. std has no getter for
+        // the name, so this reads how it prints a command whose name is not
+        // its program.
+        for variable in [None, Some(OsString::new())] {
+            let own = program(variable, "minka-ledger");
+            assert_eq!(own.get_program(), "/proc/self/exe");
+            assert_eq!(format!("{own:?}"), r#"["/proc/self/exe"] "minka-ledger""#);
+        }
     }
 }
