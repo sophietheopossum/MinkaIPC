@@ -13,13 +13,21 @@
 //!
 //! [`until`] is how a test waits for what another thread does: it looks
 //! again until the thing has happened, and never takes a sleep for it.
+//!
+//! The rest is for the apps' tests of other things: a directory of a test's
+//! own ([`Scratch`]), a fake child process, which is a /bin/sh script
+//! ([`script`], [`sh`]), and a session to try a raise on ([`raise_session`],
+//! [`assert_raised`]).
 
 use std::fmt;
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -82,6 +90,126 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "waited ten seconds for {what}");
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// A directory of a test's own, new and empty, under the temporary
+/// directory and named `<prefix>-<pid>-<name>`: after the crate whose test
+/// it is, the process and the test, so that no test ever names a file of
+/// anyone's. A socket in it has to fit in 108 bytes, which a short prefix
+/// and name keep it to. Its path is `.0`. Dropping it removes it and all
+/// that is in it, with its permission put back to 0o700 first: a test may
+/// have taken its write permission away.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(prefix: &str, name: &str) -> Scratch {
+        Scratch(made(prefix, name))
+    }
+
+    /// The same, with every link in its path followed, as a process started
+    /// there is told it is.
+    pub fn canonical(prefix: &str, name: &str) -> Scratch {
+        Scratch(made(prefix, name).canonicalize().unwrap())
+    }
+
+    /// What is in it, hidden files too, by name and sorted.
+    pub fn names(&self) -> Vec<String> {
+        names_in(&self.0)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes the directory of a [`Scratch`], empty of what an earlier run left
+/// there, and gives its path.
+fn made(prefix: &str, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// What is in the directory `dir`, hidden files too, by name and sorted.
+pub fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The shell functions the script of a fake child starts with ([`script`]):
+/// `id_of LINE` is the id of the request on LINE, `method_of LINE` the
+/// method it names, and `answer LINE RESULT` answers it with RESULT, which
+/// is JSON.
+pub const SCRIPT_HELPERS: &str = r#"
+id_of() { id=${1#*\"id\":}; printf '%s' "${id%%,*}"; }
+method_of() { method=${1#*\"method\":\"}; printf '%s' "${method%%\"*}"; }
+answer() { printf '{"id":%s,"result":%s}\n' "$(id_of "$1")" "$2"; }
+"#;
+
+/// Writes the /bin/sh script of a fake child, [`SCRIPT_HELPERS`] and then
+/// `body`, as `file` in `dir`, and gives its path.
+pub fn script(dir: &Path, file: &str, body: &str) -> PathBuf {
+    let path = dir.join(file);
+    std::fs::write(&path, format!("{SCRIPT_HELPERS}{body}")).unwrap();
+    path
+}
+
+/// /bin/sh running the script at `path`, in the directory the test runs in.
+pub fn sh(path: &Path) -> Command {
+    let mut sh = Command::new("/bin/sh");
+    sh.arg(path);
+    sh
+}
+
+/// A session to try a raise on: on its one workspace, the window w7, of
+/// `app_id` and titled `title`, focused or not, beside Firefox's, w1, which
+/// is focused when w7 is not. It answers `workspaces.get` with them,
+/// `windows.activate` as a command is answered, and any other method with
+/// an error.
+pub fn raise_session(
+    app_id: &str,
+    title: &str,
+    focused: bool,
+) -> impl Fn(&Value) -> Option<Value> + Send + 'static {
+    let (app_id, title) = (app_id.to_owned(), title.to_owned());
+    move |request| match request["method"].as_str() {
+        Some("workspaces.get") => Some(json!({ "result": {
+            "currentMonitor": "eDP-1",
+            "monitors": [{ "name": "eDP-1", "workspaces": [{ "index": 1, "windows": [
+                { "id": "w1", "appId": "firefox", "title": "Mozilla Firefox",
+                  "focused": !focused, "minimized": false },
+                { "id": "w7", "appId": app_id, "title": title,
+                  "focused": focused, "minimized": false },
+            ] }] }],
+        } })),
+        // A command's answer has no result.
+        Some("windows.activate") => Some(json!({})),
+        _ => Some(json!({ "error": "unknown method" })),
+    }
+}
+
+/// Checks what a raise sent: both of its requests, on connection
+/// `connection`, the second for the window `window`.
+#[track_caller]
+pub fn assert_raised(received: &[(usize, Value)], connection: usize, window: &str) {
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert_eq!((received[0].0, received[1].0), (connection, connection));
+    assert_eq!(
+        received[0].1,
+        json!({ "id": 1, "method": "workspaces.get", "params": {} })
+    );
+    assert_eq!(
+        received[1].1,
+        json!({ "id": 2, "method": "windows.activate", "params": { "windowId": window } })
+    );
 }
 
 /// What a [`Fake`] has seen, and its open connection.
@@ -502,5 +630,106 @@ mod tests {
             assert_eq!(Arc::strong_count(&held), 1);
             drop(client);
         }
+    }
+
+    #[test]
+    fn a_scratch_directory_is_new_and_empty_and_goes_with_all_in_it() {
+        // What a run before this one left under the name.
+        let name = format!("minka-ipc-test-{}-scratch", std::process::id());
+        let left = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("before"), "").unwrap();
+
+        let scratch = Scratch::new("minka-ipc-test", "scratch");
+        assert_eq!(scratch.0, left);
+        assert_eq!(scratch.names(), [""; 0]);
+        std::fs::write(scratch.0.join("b"), "").unwrap();
+        std::fs::write(scratch.0.join(".a"), "").unwrap();
+        assert_eq!(scratch.names(), [".a", "b"]);
+        assert_eq!(names_in(&scratch.0), [".a", "b"]);
+        // Its write permission is taken away, as a test of a save that
+        // fails takes it, and it goes all the same.
+        std::fs::set_permissions(&scratch.0, Permissions::from_mode(0o500)).unwrap();
+        drop(scratch);
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_canonical_scratch_directory_has_every_link_followed() {
+        let scratch = Scratch::canonical("minka-ipc-test", "canonical");
+        assert_eq!(scratch.0, scratch.0.canonicalize().unwrap());
+        let name = format!("minka-ipc-test-{}-canonical", std::process::id());
+        assert!(scratch.0.ends_with(name), "{:?}", scratch.0);
+    }
+
+    #[test]
+    fn a_fake_childs_script_reads_its_requests_with_the_helpers() {
+        let scratch = Scratch::new("minka-ipc-test", "script");
+        let body = r#"
+while IFS= read -r line; do
+    answer "$line" "[$(id_of "$line"),\"$(method_of "$line")\"]"
+done
+"#;
+        let path = script(&scratch.0, "child.sh", body);
+        assert_eq!(path, scratch.0.join("child.sh"));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, format!("{SCRIPT_HELPERS}{body}"));
+        let mut child = sh(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let requests = format!(
+            "{}\n{}\n",
+            json!({ "id": 7, "method": "ping", "params": {} }),
+            json!({ "id": 8, "method": "pong" })
+        );
+        // Written, and its end closed as the stdin is dropped.
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(requests.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "{\"id\":7,\"result\":[7,\"ping\"]}\n{\"id\":8,\"result\":[8,\"pong\"]}\n"
+        );
+    }
+
+    #[test]
+    fn a_raise_session_has_the_window_and_what_a_raise_sends_is_checked() {
+        for focused in [false, true] {
+            let session = raise_session("org.test", "Test", focused);
+            let reply = session(&json!({ "id": 1, "method": "workspaces.get" })).unwrap();
+            let windows = &reply["result"]["monitors"][0]["workspaces"][0]["windows"];
+            assert_eq!(windows[0]["id"], "w1");
+            assert_eq!(windows[0]["focused"], !focused);
+            assert_eq!(windows[1]["id"], "w7");
+            assert_eq!(windows[1]["appId"], "org.test");
+            assert_eq!(windows[1]["title"], "Test");
+            assert_eq!(windows[1]["focused"], focused);
+            let activate = json!({ "id": 2, "method": "windows.activate" });
+            assert_eq!(session(&activate), Some(json!({})));
+            let other = session(&json!({ "id": 3, "method": "other" }));
+            assert_eq!(other, Some(json!({ "error": "unknown method" })));
+        }
+
+        let sent = [
+            (
+                2,
+                json!({ "id": 1, "method": "workspaces.get", "params": {} }),
+            ),
+            (
+                2,
+                json!({ "id": 2, "method": "windows.activate", "params": { "windowId": "w7" } }),
+            ),
+        ];
+        assert_raised(&sent, 2, "w7");
+        // Another connection, another window, a request missing.
+        assert!(catch_unwind(|| assert_raised(&sent, 1, "w7")).is_err());
+        assert!(catch_unwind(|| assert_raised(&sent, 2, "w1")).is_err());
+        assert!(catch_unwind(|| assert_raised(&sent[..1], 2, "w7")).is_err());
     }
 }

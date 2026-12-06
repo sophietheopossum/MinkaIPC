@@ -385,6 +385,7 @@ fn read(started: Started, name: &str, stdin: &Stdin, tell: &(dyn Fn(What) + Sync
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::Scratch;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::mpsc::Receiver;
@@ -393,47 +394,32 @@ mod tests {
     /// How long a test waits for a child's next event before it fails.
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    /// What a fake child starts with: `answer LINE RESULT` answers the
-    /// request on LINE with RESULT (JSON), and `method_of LINE` is the
-    /// method that request names.
-    const HELPERS: &str = r#"
-id_of() { id=${1#*\"id\":}; printf '%s' "${id%%,*}"; }
-method_of() { method=${1#*\"method\":\"}; printf '%s' "${method%%\"*}"; }
-answer() { printf '{"id":%s,"result":%s}\n' "$(id_of "$1")" "$2"; }
-"#;
-
     /// Answers every request with the method it names, until its stdin ends.
     const ECHO: &str = r#"
 while IFS= read -r line; do answer "$line" "\"$(method_of "$line")\""; done
 "#;
 
-    /// A fake child: a /bin/sh script in a directory of its own under the
-    /// temporary directory, removed with it.
+    /// A fake child: a /bin/sh script that starts with the fake's helpers
+    /// (`fake::SCRIPT_HELPERS`: `answer LINE RESULT` answers the request on
+    /// LINE with RESULT, which is JSON, and `method_of LINE` is the method
+    /// that request names), in a directory of its own under the temporary
+    /// directory, removed with it.
     struct Fake {
-        dir: PathBuf,
+        dir: Scratch,
     }
 
     impl Fake {
         fn new(name: &str, script: &str) -> Fake {
-            let dir = std::env::temp_dir()
-                .join(format!("minka-ipc-child-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("child.sh"), format!("{HELPERS}{script}")).unwrap();
+            let dir = Scratch::new("minka-ipc-child", name);
+            crate::fake::script(&dir.0, "child.sh", script);
             Fake { dir }
         }
 
         /// Runs the script, in its directory.
         fn command(&self) -> Command {
-            let mut command = Command::new("/bin/sh");
-            command.arg(self.dir.join("child.sh")).current_dir(&self.dir);
+            let mut command = crate::fake::sh(&self.dir.0.join("child.sh"));
+            command.current_dir(&self.dir.0);
             command
-        }
-    }
-
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -695,7 +681,7 @@ echo '{"event":"ready","payload":{"n":1}}'
         let fake = Fake::new("long", "IFS= read -r line\ncat long.json\n");
         let long = "0123456789abcdef".repeat(LENGTH / 16);
         let line = format!("{}\n", json!({ "id": 1, "result": long }));
-        std::fs::write(fake.dir.join("long.json"), line).unwrap();
+        std::fs::write(fake.dir.0.join("long.json"), line).unwrap();
 
         let (client, events) = client(Stderr::Untouched);
         let answers = Answers::default();
@@ -982,7 +968,7 @@ exit 1
 "#,
         );
         let notes: String = (0..NOTES).map(|n| format!("note {n}\n")).collect();
-        std::fs::write(fake.dir.join("notes"), notes).unwrap();
+        std::fs::write(fake.dir.0.join("notes"), notes).unwrap();
 
         // This sink hands an event over only when the test takes it, so
         // the lines get through one by one, long after the child has
@@ -1015,7 +1001,7 @@ exit 1
         let fake = Fake::new("no-start", ECHO);
         let (client, events) = client(Stderr::Untouched);
         let answers = Answers::default();
-        assert!(client.start(Command::new(fake.dir.join("no-such-program"))).is_err());
+        assert!(client.start(Command::new(fake.dir.0.join("no-such-program"))).is_err());
         assert_eq!(client.generation(), 1);
         ask(&client, &answers, "nobody");
         assert_eq!(*answers.borrow(), [("nobody", Answer::NotSent)]);
