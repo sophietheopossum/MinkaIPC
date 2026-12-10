@@ -98,7 +98,11 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// anyone's. A socket in it has to fit in 108 bytes, which a short prefix
 /// and name keep it to. Its path is `.0`. Dropping it removes it and all
 /// that is in it, with its permission put back to 0o700 first: a test may
-/// have taken its write permission away.
+/// have taken its write permission away. It is renamed before it is
+/// emptied (`.<name>.gone`), so that a process a test started and that
+/// outlives it, a fake core reading the last calls a window sent, cannot
+/// add a file to it while it goes: what that process writes by the old
+/// path fails, and the directory is not left behind with that file in it.
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
@@ -121,8 +125,19 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::set_permissions(&self.0, Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&self.0);
+        let gone = gone(&self.0);
+        let dir = match std::fs::rename(&self.0, &gone) {
+            Ok(()) => &gone,
+            Err(_) => &self.0,
+        };
+        let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Where a [`Scratch`] at `dir` is moved to be removed: beside it, hidden.
+fn gone(dir: &Path) -> PathBuf {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    dir.with_file_name(format!(".{name}.gone"))
 }
 
 /// Makes the directory of a [`Scratch`], empty of what an earlier run left
@@ -130,6 +145,7 @@ impl Drop for Scratch {
 fn made(prefix: &str, name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(gone(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -652,6 +668,36 @@ mod tests {
         std::fs::set_permissions(&scratch.0, Permissions::from_mode(0o500)).unwrap();
         drop(scratch);
         assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_scratch_directory_goes_while_a_process_still_writes_in_it() {
+        // A fake core that outlives its test writes a line to a file of
+        // the directory now and then, by its path, as a window's last calls
+        // reach it: here a thread that never stops writing while the
+        // directory is removed. Removed in place, it is left with the
+        // writer's newest file in it.
+        let scratch = Scratch::new("minka-ipc-test", "writer");
+        let dir = scratch.0.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (dir, stop) = (dir.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(dir.join(format!("m{}", n % 64)), "line\n");
+                    n += 1;
+                }
+            })
+        };
+        for n in 0..64 {
+            std::fs::write(dir.join(format!("m{n}")), "").unwrap();
+        }
+        drop(scratch);
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(!dir.exists(), "{:?}", names_in(&dir));
+        assert!(!gone(&dir).exists());
     }
 
     #[test]
