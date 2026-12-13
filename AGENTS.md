@@ -34,4 +34,6 @@ process's stdio.
   `detach_logged` is the same with the program's stderr left in the app's log: MinkaMon sends
   its signals with it, so a `kill` that is refused says so there.
 - **Raising a window that is already open** is `minka_ipc::raise` (`src/raise.rs`), with the one
-  rule for "in front" (see `minka-instance/AGENTS.md`).
+  rule for "in front" and the one wait for a stalled compositor (`raise::WAIT`, 2 s). An app
+  does not call it for a second launch: `Instance::raise_on_launch` does
+  (`minka-instance/AGENTS.md`), which is why minka-instance depends on this crate.

@@ -32,6 +32,10 @@ use serde_json::{json, Value};
 
 use crate::{Blocking, IpcClient, RequestError};
 
+/// How long one raise may take, both requests together. The compositor
+/// answers in a few milliseconds; this is for one that is stalled.
+pub const WAIT: Duration = Duration::from_secs(2);
+
 /// What raising an app's window comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Raise {
