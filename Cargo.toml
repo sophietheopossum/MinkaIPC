@@ -18,3 +18,6 @@ fake = []
 [dependencies]
 calloop = "0.14"
 serde_json = "1"
+# Where the runtime directory is, by the one rule every app has (minka-dirs/, at the top of
+# the checkout): the session socket is there.
+minka-dirs = { path = "../minka-dirs" }

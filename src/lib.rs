@@ -105,21 +105,9 @@ pub struct IpcClient {
 impl IpcClient {
     /// `$XDG_RUNTIME_DIR/shojiwm-$WAYLAND_DISPLAY.sock`
     pub fn socket_path() -> Option<PathBuf> {
-        let runtime = std::env::var_os(
-            "XDG_RUNTIME_DIR",
-        )?;
-        let display = std::env::var(
-            "WAYLAND_DISPLAY",
-        ).ok()?;
-        Some(
-            PathBuf::from(
-                runtime
-            ).join(
-                format!(
-                    "shojiwm-{display}.sock"
-                )
-            )
-        )
+        let runtime = minka_dirs::runtime_dir()?;
+        let display = std::env::var("WAYLAND_DISPLAY").ok()?;
+        Some(runtime.join(format!("shojiwm-{display}.sock")))
     }
 
     /// Start the I/O thread. Insert the returned channel into a calloop
