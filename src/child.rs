@@ -32,6 +32,10 @@
 //! child's stdin, and a core that reads to the end of its input finishes
 //! the request in hand and exits by itself. Its thread waits for it, so no
 //! child is left a zombie while the app runs.
+//!
+//! A program the app starts and does not speak to (a notification, another
+//! app's window, a link in the browser) is started with [`detach`], which
+//! waits for it the same way.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -123,6 +127,39 @@ pub fn program(overridden: Option<OsString>, name: &str) -> Command {
             own
         }
     }
+}
+
+/// Starts a program the app does not speak to, and leaves it to run: with no
+/// stdio, in a process group of its own (a signal sent to the app's group is
+/// not for it), and with a thread that waits for it, so that it is not left
+/// a zombie for as long as the app runs. A shell that runs for days starts
+/// many of these. The caller builds the command, and gets the child's pid.
+pub fn detach(command: &mut Command) -> io::Result<u32> {
+    start_and_wait(command.stderr(Stdio::null()))
+}
+
+/// [`detach`], but what the program writes to its stderr goes where the
+/// app's own does, which is the app's log: for a program whose own words
+/// are worth reading there when it fails, as `kill`'s are to MinkaMon.
+pub fn detach_logged(command: &mut Command) -> io::Result<u32> {
+    start_and_wait(command.stderr(Stdio::inherit()))
+}
+
+fn start_and_wait(command: &mut Command) -> io::Result<u32> {
+    use std::os::unix::process::CommandExt;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    // Without the thread the child still runs, and is a zombie after it ends.
+    let _ = thread::Builder::new()
+        .name("minka-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
 }
 
 type Callback = Box<dyn FnOnce(Answer)>;
@@ -393,6 +430,42 @@ mod tests {
 
     /// How long a test waits for a child's next event before it fails.
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_detached_child_leads_its_own_group_and_is_waited_for() {
+        let pid = detach(Command::new("sh").args(["-c", "sleep 0.3"])).expect("sh starts");
+        // The process group is the third field after the name in brackets.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("it is running");
+        let after_name = stat.rsplit(')').next().expect("a name in brackets");
+        assert_eq!(
+            after_name.split_whitespace().nth(2),
+            Some(pid.to_string().as_str())
+        );
+        let stderr = std::fs::read_link(format!("/proc/{pid}/fd/2")).expect("its stderr");
+        assert_eq!(stderr, Path::new("/dev/null"));
+        // A child nobody waits for stays in /proc, as a zombie, after it ends.
+        crate::fake::until("the detached child to be waited for", || {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+    }
+
+    #[test]
+    fn a_logged_child_writes_its_errors_where_the_app_does() {
+        let pid = detach_logged(Command::new("sh").args(["-c", "sleep 0.3"])).expect("sh starts");
+        let stderr = std::fs::read_link(format!("/proc/{pid}/fd/2")).expect("its stderr");
+        let ours = std::fs::read_link("/proc/self/fd/2").expect("this test's stderr");
+        assert_eq!(stderr, ours);
+        let stdout = std::fs::read_link(format!("/proc/{pid}/fd/1")).expect("its stdout");
+        assert_eq!(stdout, Path::new("/dev/null"));
+        crate::fake::until("the logged child to be waited for", || {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_an_error_to_the_caller() {
+        assert!(detach(&mut Command::new("/nonexistent/minka-no-such-program")).is_err());
+    }
 
     /// Answers every request with the method it names, until its stdin ends.
     const ECHO: &str = r#"

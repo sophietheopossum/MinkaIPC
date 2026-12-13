@@ -27,5 +27,11 @@ process's stdio.
   (250 ms, 200 ms) keep what is periodic, MinkaMon's `workspaces.get` that renews its
   `windows.rects` lease included. `spawn` is the same thread with a sink into a calloop channel,
   for MinkaFX, whose own loop is a calloop one and takes the channel as an event source.
+- **A program an app starts and does not speak to** (a notification, another app's window, a link
+  in the browser) is started with `minka_ipc::child::detach` (12/12/2026): no stdio, a process
+  group of its own, and a thread that waits for it. A bare `Command::spawn` whose `Child` is
+  dropped leaves a zombie for as long as the app runs, and the shell runs for days.
+  `detach_logged` is the same with the program's stderr left in the app's log: MinkaMon sends
+  its signals with it, so a `kill` that is refused says so there.
 - **Raising a window that is already open** is `minka_ipc::raise` (`src/raise.rs`), with the one
   rule for "in front" (see `minka-instance/AGENTS.md`).
