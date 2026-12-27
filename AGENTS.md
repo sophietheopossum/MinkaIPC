@@ -15,6 +15,12 @@ process's stdio.
   closing its stdin lets it finish the request in hand and end. MinkaSyu's window
   (`MinkaSyu/gui/src/core.rs`) and MinkaLedger's new one (`MinkaLedger/gui/src/core.rs`) use it.
   The words for each failure, and whether the core is started again, stay in the app.
+- **The core at the other end is `minka_ipc::server`** (`src/server.rs`, 27/12/2026): the loop
+  over stdin (`requests`), a line read as a `Request`, the line that answers it (`reply`), a
+  broadcast's (`event`), and the one way a line goes out (`say`, whole and flushed). MinkaSyu's
+  core and MinkaLedger's are methods around it: what a refusal is, which thread answers and a
+  handler that panics stay in each. MinkaThermal's service is not on it: it serves sockets, which
+  must never make it wait, and it answers a line it cannot read.
 - **The session socket half** (the socket itself and its methods are in `docs/agents/shojiwm.md`).
   The apps reach the ShojiWM socket through MinkaIPC, whose I/O thread hands each event (connected,
   disconnected, a reply, a broadcast) to a sink the app gives it (`IpcClient::spawn_to(path,

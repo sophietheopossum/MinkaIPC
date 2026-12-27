@@ -26,7 +26,7 @@
 //!
 //! [`child`] is the same wire format over the stdio of a child process, an
 //! app's own core, under the same rule: a thread reads, and hands what it
-//! reads to a sink.
+//! reads to a sink. [`server`] is that core's end of it.
 
 use std::io::{
     BufRead,
@@ -64,6 +64,7 @@ pub mod child;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod raise;
+pub mod server;
 
 #[derive(Debug)]
 pub enum IpcEvent {
