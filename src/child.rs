@@ -422,7 +422,7 @@ fn read(started: Started, name: &str, stdin: &Stdin, tell: &(dyn Fn(What) + Sync
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::Scratch;
+    use crate::fake::{Scratch, until};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::mpsc::Receiver;
@@ -1010,6 +1010,12 @@ echo '{"event":"bye","payload":null}'
         let answers = Answers::default();
         client.start(command).unwrap();
         let pid = pid_of(&client, &events);
+
+        // A child that another test starts at that moment has the end that
+        // reads too, until it is the program it is to be.
+        until("the last reader to go", || {
+            lock(&client.stdin.borrow()).as_mut().unwrap().write_all(b"\n").is_err()
+        });
 
         // The child lives and nobody reads the pipe: the write fails, now
         // and the next time.
