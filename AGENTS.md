@@ -30,7 +30,7 @@ process's stdio.
   `ui_channel`, so each is handled as it arrives, before the next frame, and none of them polls
   (her "please do not use the 250ms model", 4/12/2026). The shell and MinkaMon make that channel
   in their root (`start_services`), so it outlives every layer and window; their service timers
-  (250 ms, 200 ms) keep what is periodic, MinkaMon's `workspaces.get` that renews its
+  (1 s, 200 ms) keep what is periodic, MinkaMon's `workspaces.get` that renews its
   `windows.rects` lease included. `spawn` is the same thread with a sink into a calloop channel,
   for MinkaFX, whose own loop is a calloop one and takes the channel as an event source.
 - **A program an app starts and does not speak to** (a notification, another app's window, a link
